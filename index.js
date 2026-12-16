@@ -669,6 +669,86 @@ app.post('/api/daily-closings', (req, res) => {
   res.status(201).json({ closing, dailyClosings: db.dailyClosings });
 });
 
+// ==================== SCAN HANDWRITTEN SALES NOTEBOOK (GEMINI VISION) ====================
+app.post('/api/scan-sales-book', async (req, res) => {
+  try {
+    const db = loadDB();
+    const { imageBase64, mimeType = 'image/jpeg', apiKey } = req.body;
+    const key = (apiKey || db.storeInfo?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+
+    if (!key) {
+      return res.status(400).json({
+        error: 'Please paste your free Gemini API Key first (from aistudio.google.com).',
+      });
+    }
+    if (!imageBase64) {
+      return res.status(400).json({ error: 'Please upload or take a photo of your sales notebook.' });
+    }
+
+    const catalogText = db.items
+      .map((i) => `ID:${i.id} | Name:${i.name} | Category:${i.category} | Price:${i.sellPrice}`)
+      .join('\n');
+
+    const prompt = `You are an assistant for a ladies fancy & stationery store called RR FASHIONS.
+Read the handwritten sales entries in this notebook photo and match each sold item to the closest item in our store catalog below.
+
+STORE CATALOG:
+${catalogText || '(Catalog is empty)'}
+
+Return ONLY a valid JSON array (no markdown, no explanation) where each element has:
+{
+  "itemId": "matched catalog ID or null if not in catalog",
+  "name": "matched catalog item name (or handwritten item name if not in catalog)",
+  "handwrittenText": "what was written in the notebook",
+  "qty": number (default 1 if not specified),
+  "price": number (unit selling price from catalog or notebook)
+}`;
+
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(
+      key
+    )}`;
+
+    const response = await fetch(geminiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              {
+                inlineData: {
+                  mimeType,
+                  data: imageBase64,
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      const msg = errData?.error?.message || `Gemini API error (${response.status})`;
+      return res.status(400).json({ error: msg });
+    }
+
+    const data = await response.json();
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+    const cleaned = rawText.replace(/```json|```/g, '').trim();
+    const parsed = JSON.parse(cleaned);
+
+    res.json({ entries: Array.isArray(parsed) ? parsed : [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to read notebook photo' });
+  }
+});
+
 // Reset / clear sample data
 app.post('/api/reset-data', (req, res) => {
   const db = loadDB();
